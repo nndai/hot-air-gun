@@ -59,13 +59,19 @@ private:
 	uint8_t _pin;
 	uint8_t _pwmFanChannel;
 	uint8_t _speedCurrent = 0; // 0-100%
+	bool _isError;
 
 public:
 	Fan(uint8_t pin, uint8_t pwmFanChannel) : _pin(pin), _pwmFanChannel(pwmFanChannel) {
-		ledcSetup(_pwmFanChannel, 1000, 8);
+		if(ledcSetup(_pwmFanChannel, 1000, 8) == 0){
+			Serial.println("ledcSetup failed for Fan!");
+			_isError = true;
+			return;
+		}
 		ledcAttachPin(_pin, _pwmFanChannel);
 		ledcWrite(_pwmFanChannel, 0);
 		_speedCurrent = 0;
+		_isError = false;
 	}
 
 	/**
@@ -93,6 +99,10 @@ public:
 
 	bool isOn() {
 		return _speedCurrent > 0;
+	}
+
+	bool isError() {
+		return _isError;
 	}
 
 	~Fan() {
@@ -315,9 +325,9 @@ void taskDisplay(void* pvParameters) {
 	while (true) {
 		if (errorFlag) {
 			img.setFreeFont();
-			img.fillScreen(TFT_WHITE);
+			img.fillScreen(TFT_BACKGROUND_COLOR);
 			img.setTextColor(TFT_RED);
-			img.setTextSize(2);
+			img.setTextSize(1);
 			img.setTextWrap(true);
 			img.drawString(ERROR_MESSAGES[errorFlag], 10, 10);
 			img.setTextWrap(false);
@@ -401,6 +411,24 @@ void checkSwitchOnWhenStart() {
 	}
 }
 
+void checkFanInitError(){
+	if (fan.isError()) {
+		img.fillScreen(TFT_BACKGROUND_COLOR);
+		img.setTextColor(TFT_RED);
+
+		img.setTextSize(1);
+		img.setFreeFont(&FreeSans9pt7b);
+		img.drawString("Fan init error!", 26, 10);
+		img.drawString("Please check", 27, 37);
+		img.drawString("the fan class", 30, 54);
+		img.pushSprite(0, 0);
+		while (true) {
+			beepBuzzer();
+			vTaskDelay(1000);
+		}
+	}
+}
+
 void setup() {
 	Serial.begin(115200);
 
@@ -424,9 +452,11 @@ void setup() {
 	img.setSwapBytes(true);
 	img.setTextColor(TFT_WHITE);
 
-	beepBuzzer();
 
+	checkFanInitError();
 	checkSwitchOnWhenStart();
+
+	beepBuzzer();
 
 	buttonEnc.attachClick(handleButtonEncoderPress);
 	buttonEnc.attachLongPressStart(handleButtonEncoderLongPress);
