@@ -2,6 +2,9 @@
 #include <MAX6675.h>	// https://github.com/adafruit/MAX6675-library
 #include <TFT_eSPI.h>	// https://github.com/Bodmer/TFT_eSPI
 #include <OneButton.h>	// https://github.com/mathertel/OneButton
+#include "luffy.c"
+#include <Adafruit_MAX31855.h>
+
 
 #define MAX6675_SO_PIN 14
 #define MAX6675_CS_PIN 12
@@ -23,21 +26,20 @@
 
 #define MOC3041_PIN  32
 #define AC_CYCLE_MS 20
-#define PWM_CYCLES 100
+#define PWM_CYCLES 50
 
 #define HEATER_ON digitalWrite(MOC3041_PIN, LOW)
 #define HEATER_OFF digitalWrite(MOC3041_PIN, HIGH)
 
-#define HEATER_TEMP_MIN 50
-#define HEATER_TEMP_MAX 400
+#define HEATER_TEMP_MIN 10
+#define HEATER_TEMP_MAX 480
 
-#define FAN_SPEED_MIN 30
+#define FAN_SPEED_MIN 10
 #define FAN_SPEED_MAX 100
 
-#define FAN_ON_TEMP 50
-#define FAN_OFF_TEMP 45
+#define FAN_ON_TEMP 100
+#define FAN_OFF_TEMP 70
 
-#define TFT_BACKGROUND_COLOR 0x229
 
 enum ErrorCodes {
 	NO_ERROR = 0,
@@ -47,10 +49,10 @@ enum ErrorCodes {
 };
 
 const char* ERROR_MESSAGES[] = {
-	"No Error",
-	"Thermocouple Error",
-	"Heater Error",
-	"Fan Error",
+  "No Error",
+  "Thermocouple Error",
+  "Heater Error",
+  "Fan Error",
 };
 
 
@@ -63,8 +65,8 @@ private:
 
 public:
 	Fan(uint8_t pin, uint8_t pwmFanChannel) : _pin(pin), _pwmFanChannel(pwmFanChannel) {
-		if(ledcSetup(_pwmFanChannel, 1000, 8) == 0){
-			Serial.println("ledcSetup failed for Fan!");
+		if (ledcSetup(_pwmFanChannel, 1000, 8) == 0) {
+			//Serial.println("ledcSetup failed for Fan!");
 			_isError = true;
 			return;
 		}
@@ -82,7 +84,7 @@ public:
 		if (percent > 100) percent = 100;
 		if (_speedCurrent == percent) return;
 
-		uint8_t speed = (uint8_t)((percent / 100.0) * 255);
+		uint8_t speed = (uint8_t)((map(percent, 10, 100, 40, 100) / 100.0) * 255);
 		ledcWrite(_pwmFanChannel, speed);
 		_speedCurrent = percent;
 	}
@@ -118,16 +120,17 @@ enum MenuMode {
 };
 
 
-MAX6675 thermocouple(MAX6675_SCL_PIN, MAX6675_CS_PIN, MAX6675_SO_PIN);
+//MAX6675 thermocouple(MAX6675_SCL_PIN, MAX6675_CS_PIN, MAX6675_SO_PIN);
+Adafruit_MAX31855 thermocouple(MAX6675_SCL_PIN, MAX6675_CS_PIN, MAX6675_SO_PIN);
 Fan fan(FAN_PIN, 0);
 
-TFT_eSPI tft;
+TFT_eSPI tft(TFT_WIDTH, TFT_HEIGHT); // Invoke custom library
 TFT_eSprite img = TFT_eSprite(&tft);
 
 OneButton buttonEnc(ENC_BTN_PIN, true, true);
 
-volatile uint8_t fanSpeedTarget = FAN_SPEED_MIN; // 0-100%
-volatile uint16_t temperatureTarget = 40; // °C
+volatile uint8_t fanSpeedTarget = 80; // 0-100%
+volatile uint16_t temperatureTarget = 350; // °C
 volatile float temperatureCurrent = 25; // °C
 
 volatile bool isOn = false; // On/Off state of the machine
@@ -137,116 +140,152 @@ volatile MenuMode menuMode = CHANGE_TEMP;
 volatile uint32_t heaterDutyCycleCurrent = 0;
 
 
-
-
-// ====== Hàm PID ======
-float Kp = 10, Ki = 0.5, Kd = 2;
+// ====== PID params ======
+float Kp = 2, Ki = 1.5, Kd = 0.5;  // cần tune lại
 float error_accu = 0;
 float lastTemperatureCurrent = 0;
 float iThresh = 5;
+float Ts = 0.2; // giây (250 ms)
 
 void computePID() {
-	float error = temperatureTarget - temperatureCurrent;
-	float velocity = lastTemperatureCurrent - temperatureCurrent;
-
-	if (abs(error) < iThresh) {
-		error_accu += error;
-	}
-	else {
+	if (!isOn) {
+		heaterDutyCycleCurrent = 0;
 		error_accu = 0;
+		lastTemperatureCurrent = temperatureCurrent;
+		return;	
 	}
 
-	float PID_drive =
-		error * Kp +
-		error_accu * Ki +
-		velocity * Kd;
+	float error = temperatureTarget - temperatureCurrent;
+	float derivative = -(temperatureCurrent - lastTemperatureCurrent) / Ts;
 
+	// Anti-windup
+	if (abs(error) < iThresh) {
+		error_accu += error * Ts;
+	}
+
+	float PID_drive = (Kp * error) + (Ki * error_accu) + (Kd * derivative);
+	//Serial.printf("T: %.1f, E: %.1f, EC: %.1f, D: %.1f => PID: %f\n", temperatureCurrent, error, error_accu, derivative, PID_drive);
 	if (PID_drive > PWM_CYCLES) PID_drive = PWM_CYCLES;
 	if (PID_drive < 0) PID_drive = 0;
 
 	heaterDutyCycleCurrent = (int)PID_drive;
 	lastTemperatureCurrent = temperatureCurrent;
+
+	
 }
 
 // ====== Task Heater Control ======
 void taskHeaterControl(void* pvParameters) {
-	uint32_t heaterCtr = 0;
+	uint32_t acc = 0;
 	while (true) {
 		if (errorFlag != NO_ERROR) {
 			HEATER_OFF;
-			vTaskDelay(1000);
+			vTaskDelay(pdMS_TO_TICKS(1000));
 			continue;
 		}
-		if (heaterCtr < heaterDutyCycleCurrent) {
+
+		// phân phối đều duty
+		acc += heaterDutyCycleCurrent;
+		if (acc >= PWM_CYCLES) {
+			acc -= PWM_CYCLES;
 			HEATER_ON;
+			////Serial.println("Heater ON");
 		}
 		else {
 			HEATER_OFF;
+			////Serial.println("Heater OFF");
 		}
-		heaterCtr++;
-		if (heaterCtr >= PWM_CYCLES) heaterCtr = 0;
 
-		vTaskDelay(AC_CYCLE_MS);
+		vTaskDelay(pdMS_TO_TICKS(AC_CYCLE_MS));  // delay theo chu kỳ AC (20ms @50Hz)
 	}
 }
+
 
 // ====== Task Thermocouple ======
 void taskRefreshThermocouple(void* pvParameters) {
+	bool error = false;
+	float temp;
 	while (true) {
-		temperatureCurrent = thermocouple.readCelsius();
-		if (temperatureCurrent < 10) {
-			Serial.println("Thermocouple error!");
-			errorFlag = THERMOCOUPLE_ERROR; // Đặt cờ lỗi
-			heaterDutyCycleCurrent = 0; // Tắt heater
+		temp = thermocouple.readCelsius();
+		if(isnan(temp)) {
+			if(error){
+				temperatureCurrent = temp;
+			}
+			else {
+				error = true;
+				vTaskDelay(pdMS_TO_TICKS(500));
+				continue;
+			}
+		}
+		else {
+			error = false;
+			temperatureCurrent = temp;
+		}
+
+		if (isnan(temperatureCurrent)) {
+			//Serial.println("Thermocouple error!");
+			errorFlag = THERMOCOUPLE_ERROR;
+			heaterDutyCycleCurrent = 0;
+			temperatureCurrent = 0;
 			HEATER_OFF;
 		}
 		else {
-			errorFlag = NO_ERROR; // Xóa cờ lỗi
+			errorFlag = NO_ERROR;
 			computePID();
-			Serial.printf("Temp: %.2f °C | Set: %.2f °C | Duty: %d/%d\n",
-				temperatureCurrent, temperatureTarget, heaterDutyCycleCurrent, PWM_CYCLES);
 		}
-		vTaskDelay(500);
+		vTaskDelay(pdMS_TO_TICKS((uint32_t)(Ts * 1000)));
 	}
 }
 
-void beepBuzzer() {
+
+
+void beepBuzzer(void* p) {
+	uint16_t duration = (p == NULL) ? 100 : *((uint16_t*)p);
 	digitalWrite(BUZZER_PIN, HIGH);
-	vTaskDelay(100);
+	vTaskDelay(pdMS_TO_TICKS(duration));
+	digitalWrite(BUZZER_PIN, LOW);
+	delete (uint16_t*)p;
+	vTaskDelete(NULL);
+}
+
+void beepBuzzer(uint16_t duration = 100) {
+	digitalWrite(BUZZER_PIN, HIGH);
+	vTaskDelay(pdMS_TO_TICKS(duration));
 	digitalWrite(BUZZER_PIN, LOW);
 }
 
+void beepAsync(uint16_t duration = 100) {
+	uint16_t* p = new uint16_t(duration);
+	xTaskCreatePinnedToCore(beepBuzzer, "Beep", 1024, p, 1, NULL, xPortGetCoreID() == 0 ? 1 : 0);
+}
+
+
 // ====== Task Encoder ======
 void taskEncoder(void* pvParameters) {
-	uint8_t lastEncA = HIGH;
+	uint8_t lastEncA = digitalRead(ENC_A_PIN);
+
 	while (true) {
 		uint8_t encA = digitalRead(ENC_A_PIN);
+		uint8_t encB = digitalRead(ENC_B_PIN);
+
 		if (encA != lastEncA) {
-			uint8_t encB = digitalRead(ENC_B_PIN);
-			int8_t valueChange;
-
-			if (encB != encA) {
-				valueChange = 5;
-			}
-			else {
-				valueChange = -5;
-			}
-
+			int8_t changeValue = 5;
+			if (encB == encA) changeValue = -changeValue;
 			if (menuMode == CHANGE_TEMP) {
-				temperatureTarget += valueChange;
-				if (temperatureTarget < HEATER_TEMP_MIN) temperatureTarget = HEATER_TEMP_MIN;
-				else if (temperatureTarget > HEATER_TEMP_MAX) temperatureTarget = HEATER_TEMP_MAX;
+				temperatureTarget = constrain(temperatureTarget + changeValue, HEATER_TEMP_MIN, HEATER_TEMP_MAX);
 			}
 			else if (menuMode == CHANGE_FAN_SPEED) {
-				fanSpeedTarget += valueChange;
-				if (fanSpeedTarget < FAN_SPEED_MIN) fanSpeedTarget = FAN_SPEED_MIN;
-				else if (fanSpeedTarget > FAN_SPEED_MAX) fanSpeedTarget = FAN_SPEED_MAX;
+				fanSpeedTarget = constrain(fanSpeedTarget + changeValue, FAN_SPEED_MIN, FAN_SPEED_MAX);
 			}
-			beepBuzzer();
+			else {
+				// TODO
+			}
+			beepAsync(10);
 		}
+
 		lastEncA = encA;
 		buttonEnc.tick();
-		vTaskDelay(15);
+		vTaskDelay(pdMS_TO_TICKS(2));
 	}
 }
 
@@ -258,7 +297,7 @@ void taskFanControl(void* pvParameters) {
 			else if (fanSpeedTarget > FAN_SPEED_MAX) fanSpeedTarget = FAN_SPEED_MAX;
 			if (fan.getCurrentSpeed() != fanSpeedTarget) {
 				fan.on(fanSpeedTarget);
-				Serial.printf("Fan speed set to %d%%\n", fanSpeedTarget);
+				//Serial.printf("Fan speed set to %d%%\n", fanSpeedTarget);
 			}
 		}
 		else {
@@ -267,8 +306,8 @@ void taskFanControl(void* pvParameters) {
 				uint8_t count = 0;
 
 				// Turn on fan less than 5s
-				while(!isOn && count < 50) {
-					vTaskDelay(100);
+				while (!isOn && count < 50) {
+					vTaskDelay(pdMS_TO_TICKS(100));
 					count++;
 				}
 			}
@@ -276,84 +315,125 @@ void taskFanControl(void* pvParameters) {
 				fan.off();
 			}
 		}
-		vTaskDelay(100);
+		vTaskDelay(pdMS_TO_TICKS(100));
 	}
 }
 
 void handleButtonEncoderPress() {
-	Serial.println("Button Encoder Pressed detected");
+	//Serial.println("Button Encoder Pressed detected");
 	if (menuMode == CHANGE_TEMP) {
 		menuMode = CHANGE_FAN_SPEED;
-		Serial.println("Switched to Change Fan Speed mode");
+		//Serial.println("Switched to Change Fan Speed mode");
 	}
 	else if (menuMode == CHANGE_FAN_SPEED) {
 		menuMode = CHANGE_TEMP;
-		Serial.println("Switched to Change Temperature mode");
+		//Serial.println("Switched to Change Temperature mode");
 	}
 	else {
 		// TODO
 	}
-	beepBuzzer();
+	beepAsync(50);
 }
 
 void handleButtonEncoderLongPress() {
-	Serial.println("Button Encoder Long Press detected");
-	beepBuzzer();
+	//Serial.println("Button Encoder Long Press detected");
+	beepAsync();
 	// TODO
 }
 
 void handleButtonEncoderDuplicatePress() {
-	Serial.println("Button Encoder Duplicate Press detected");
-	beepBuzzer();
+	//Serial.println("Button Encoder Duplicate Press detected");
+	beepAsync();
 	// TODO
 }
 
 // ====== Task Display ======
 const uint8_t PROGMEM imageFanBits[] = {
-	0x07,0x80,0x00,0x0f,0x80,0x00,0x1f,0x8c,0x00,0x3f,0x3e,
-	0x00,0x3f,0x3f,0x00,0x1f,0x7f,0x80,0x1d,0xdf,0x80,0x07,
-	0xff,0x80,0xe3,0xe3,0x80,0xff,0xe0,0x00,0xfd,0xdc,0x00,
-	0xff,0x7e,0x00,0x7e,0x7e,0x00,0x3e,0x7e,0x00,0x18,0xfc,
-	0x00,0x00,0xf8,0x00,0x00,0x70,0x00 };
+  0x07,0x80,0x00,0x0f,0x80,0x00,0x1f,0x8c,0x00,0x3f,0x3e,
+  0x00,0x3f,0x3f,0x00,0x1f,0x7f,0x80,0x1d,0xdf,0x80,0x07,
+  0xff,0x80,0xe3,0xe3,0x80,0xff,0xe0,0x00,0xfd,0xdc,0x00,
+  0xff,0x7e,0x00,0x7e,0x7e,0x00,0x3e,0x7e,0x00,0x18,0xfc,
+  0x00,0x00,0xf8,0x00,0x00,0x70,0x00 };
 
 const uint8_t PROGMEM imageTemperatureBits[] = {
-	0x1c,0x00,0x22,0x02,0x2b,0x05,0x2a,0x02,0x2b,0x38,0x2a,
-	0x60,0x2b,0x40,0x2a,0x40,0x2a,0x60,0x49,0x38,0x9c,0x80,
-	0xae,0x80,0xbe,0x80,0x9c,0x80,0x41,0x00,0x3e,0x00 };
+  0x1c,0x00,0x22,0x02,0x2b,0x05,0x2a,0x02,0x2b,0x38,0x2a,
+  0x60,0x2b,0x40,0x2a,0x40,0x2a,0x60,0x49,0x38,0x9c,0x80,
+  0xae,0x80,0xbe,0x80,0x9c,0x80,0x41,0x00,0x3e,0x00 };
 
 void taskDisplay(void* pvParameters) {
 	while (true) {
+		// Background
+		img.fillSprite(TFT_BACKGROUND_COLOR);
+
 		if (errorFlag) {
-			img.setFreeFont();
-			img.fillScreen(TFT_BACKGROUND_COLOR);
-			img.setTextColor(TFT_RED);
-			img.setTextSize(1);
-			img.setTextWrap(true);
-			img.drawString(ERROR_MESSAGES[errorFlag], 10, 10);
-			img.setTextWrap(false);
+			if (errorFlag == THERMOCOUPLE_ERROR) {
+				img.setTextColor(TFT_RED);
+				img.setTextSize(2);
+				img.setFreeFont();
+				img.drawString("THERMOCOUPLE", 9, 6);
+				img.drawString("ERROR", 51, 26);
+
+				uint8_t e = thermocouple.readError();
+				img.setTextColor(0xFFFF);
+				img.setTextSize(1);
+				if (e & MAX31855_FAULT_OPEN) {
+					img.drawString("Thermocouple is open,", 21, 52);
+					img.drawString("no connections", 39, 64);
+				}
+				else if (e & MAX31855_FAULT_SHORT_GND) {
+					img.drawString("Thermocouple is", 33, 52);
+					img.drawString("short-circuited to GND", 15, 64);
+				}
+				else if (e & MAX31855_FAULT_SHORT_VCC){
+					img.drawString("Thermocouple is", 33, 52);
+					img.drawString("short-circuited to VCC", 15, 64);
+				}
+				else if (e & MAX31855_FAULT_SHORT_VCC) {
+					img.setTextSize(2);
+					img.drawString("FAULT ALL", 27, 59);
+				}
+				else {
+					img.setTextSize(2);
+					img.drawString("UNKNOWN FAULT", 3, 59);
+				}
+
+			}
+			else if(errorFlag == FAN_ERROR){
+				img.setTextColor(0xF800);
+				img.setTextSize(2);
+				img.setFreeFont();
+				img.drawString("FAN ERROR", 27, 17);
+			}
+
 			img.pushSprite(0, 0);
-			vTaskDelay(1000);
+			vTaskDelay(pdMS_TO_TICKS(1000));
 			continue;
 		}
-		// Background
-		img.fillScreen(TFT_BACKGROUND_COLOR);
+
 
 		// Draw temperature current
 		img.setTextColor(0xF800);
 		img.setTextSize(2);
 		img.setFreeFont(&FreeSansBold12pt7b);
-		img.drawString(String(temperatureCurrent, 0), 30, 23);
-		
+
+		int32_t temperatureCurrentInt = (int32_t)(temperatureCurrent);
+		if (temperatureCurrentInt < 100) {
+			img.drawString(String(temperatureCurrentInt), 46, 23);
+		}
+		else {
+			img.drawString(String(temperatureCurrentInt), 30, 23);
+		}
+
 		// Draw °C
 		img.fillEllipse(114, 32, 3, 3, 0xF800);
 		img.drawString("c", 114, 23);
 
 		//Draw selected mode
 		if (menuMode == CHANGE_TEMP) {
-			tft.fillRoundRect(1, 1, 53, 21, 4, 0x127);
+			img.fillRoundRect(1, 1, 53, 21, 4, 0x4208);
 		}
 		else if (menuMode == CHANGE_FAN_SPEED) {
-			tft.fillRoundRect(60, 1, 56, 21, 4, 0x127);
+			img.fillRoundRect(60, 1, 56, 21, 4, 0x4208);
 		}
 
 		//Draw temperature target
@@ -378,26 +458,26 @@ void taskDisplay(void* pvParameters) {
 		}
 
 		//Draw heater duty cycle
-		img.setTextColor(0xFFFF);
-		img.setTextSize(1);
-		img.setFreeFont();
-		img.drawString("Duty: " + String(heaterDutyCycleCurrent) + "%", 54, 66);
-
 		img.drawRoundRect(10, 62, 140, 16, 5, 0xFFFF);
 		img.drawRoundRect(9, 61, 142, 18, 7, 0xFFFF);
 		if (heaterDutyCycleCurrent > 0) {
 			img.fillRoundRect(11, 63, uint8_t(11 + (heaterDutyCycleCurrent * 128 / PWM_CYCLES)), 14, 3, 0xE8EC);
 		}
 
+		img.setTextColor(0xFFFF);
+		img.setTextSize(1);
+		img.setFreeFont();
+		img.drawString("Duty: " + String(heaterDutyCycleCurrent) + "%", 54, 66);
+
 		img.pushSprite(0, 0);
 
-		vTaskDelay(250);
+		vTaskDelay(pdMS_TO_TICKS(100));
 	}
 }
 
 void checkSwitchOnWhenStart() {
-	if(digitalRead(SWITCH_ON_OFF_PIN) == LOW) {
-		img.fillScreen(TFT_BACKGROUND_COLOR);
+	if (digitalRead(SWITCH_ON_OFF_PIN) == LOW) {
+		img.fillSprite(TFT_BACKGROUND_COLOR);
 		img.setTextColor(TFT_RED);
 		img.setTextSize(2);
 		img.drawString("Please turn", 15, 9);
@@ -405,15 +485,15 @@ void checkSwitchOnWhenStart() {
 		img.drawString("switch", 45, 55);
 		img.pushSprite(0, 0);
 		while (digitalRead(SWITCH_ON_OFF_PIN) == LOW) {
-			beepBuzzer();
-			vTaskDelay(100);
+			beepBuzzer(100);
+			vTaskDelay(pdMS_TO_TICKS(1000));
 		}
 	}
 }
 
-void checkFanInitError(){
+void checkFanInitError() {
 	if (fan.isError()) {
-		img.fillScreen(TFT_BACKGROUND_COLOR);
+		img.fillSprite(TFT_BACKGROUND_COLOR);
 		img.setTextColor(TFT_RED);
 
 		img.setTextSize(1);
@@ -423,14 +503,14 @@ void checkFanInitError(){
 		img.drawString("the fan class", 30, 54);
 		img.pushSprite(0, 0);
 		while (true) {
-			beepBuzzer();
-			vTaskDelay(1000);
+			beepBuzzer(100);
+			vTaskDelay(pdMS_TO_TICKS(1000));
 		}
 	}
 }
 
 void setup() {
-	Serial.begin(115200);
+	//Serial.begin(115200);
 
 	pinMode(MOC3041_PIN, OUTPUT);
 	HEATER_OFF;
@@ -444,19 +524,21 @@ void setup() {
 	digitalWrite(BUZZER_PIN, LOW);
 
 	tft.init();
-	tft.setRotation(3);
+	tft.setRotation(1);
 	tft.setSwapBytes(true);
-	tft.fillScreen(TFT_BACKGROUND_COLOR);
 
-	img.createSprite(160, 80);
+	tft.pushImage(0, 0, 160, 80, luffy);
+	beepAsync();
+	delay(1000);
+
+	img.createSprite(tft.width(), tft.height());
 	img.setSwapBytes(true);
-	img.setTextColor(TFT_WHITE);
 
 
 	checkFanInitError();
 	checkSwitchOnWhenStart();
 
-	beepBuzzer();
+
 
 	buttonEnc.attachClick(handleButtonEncoderPress);
 	buttonEnc.attachLongPressStart(handleButtonEncoderLongPress);
@@ -466,26 +548,25 @@ void setup() {
 	xTaskCreatePinnedToCore(taskEncoder, "Encoder Read", 2048, NULL, 1, NULL, 0);
 	xTaskCreatePinnedToCore(taskRefreshThermocouple, "Thermocouple Read", 2048, NULL, 3, NULL, 0);
 	xTaskCreatePinnedToCore(taskFanControl, "Fan Control", 2048, NULL, 2, NULL, 1);
-	xTaskCreatePinnedToCore(taskDisplay, "Display", 4096, NULL, 1, NULL, 1);
+	xTaskCreatePinnedToCore(taskDisplay, "Display", 8196, NULL, 1, NULL, 1);
 
 }
 
 void loop() {
-	if(digitalRead(SWITCH_ON_OFF_PIN) == LOW) {
+	if (digitalRead(SWITCH_ON_OFF_PIN) == LOW) {
 		if (!isOn) {
 			isOn = true;
-			beepBuzzer();
-			Serial.println("Machine turned ON");
+			beepAsync();
+			//Serial.println("Machine turned ON");
 		}
 	}
 	else {
 		if (isOn) {
 			isOn = false;
-			beepBuzzer();
-			Serial.println("Machine turned OFF");
+			beepAsync();
+			//Serial.println("Machine turned OFF");
 		}
 	}
 
-	vTaskDelay(100);
+	vTaskDelay(pdMS_TO_TICKS(100));
 }
-
