@@ -203,22 +203,24 @@ void taskHeaterControl(void* pvParameters) {
 
 // ====== Task Thermocouple ======
 void taskRefreshThermocouple(void* pvParameters) {
-	bool error = false;
+	bool firstError = false;
 	float temp;
 	while (true) {
 		temp = thermocouple.readCelsius();
+
+		// Bỏ qua lỗi đầu tiên
 		if(isnan(temp)) {
-			if(error){
+			if (firstError) {
 				temperatureCurrent = temp;
 			}
 			else {
-				error = true;
+				firstError = true;
 				vTaskDelay(pdMS_TO_TICKS(500));
 				continue;
 			}
 		}
 		else {
-			error = false;
+			firstError = false;
 			temperatureCurrent = temp;
 		}
 
