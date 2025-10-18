@@ -1,9 +1,10 @@
 #include <Arduino.h>
-#include <MAX6675.h>	// https://github.com/adafruit/MAX6675-library
-#include <TFT_eSPI.h>	// https://github.com/Bodmer/TFT_eSPI
-#include <OneButton.h>	// https://github.com/mathertel/OneButton
+#include <MAX6675.h>			// https://github.com/adafruit/MAX6675-library
+#include <TFT_eSPI.h>			// https://github.com/Bodmer/TFT_eSPI
+#include <OneButton.h>			// https://github.com/mathertel/OneButton
+#include <Adafruit_MAX31855.h> 	// https://github.com/adafruit/Adafruit-MAX31855-library
 #include "luffy.c"
-#include <Adafruit_MAX31855.h>
+
 
 
 #define MAX6675_SO_PIN 14
